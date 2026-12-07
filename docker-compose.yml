@@ -1,0 +1,36 @@
+# Izolowany kontener: własna sieć, port tylko na localhost, system plików tylko do odczytu,
+# bez uprawnień roota i z limitami zasobów. Na zewnątrz wystawia go wyłącznie nginx (HTTPS).
+services:
+  agent:
+    build: .
+    image: mkm-agent:latest
+    container_name: mkm-agent
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      PROFILE_PATH: /data/profil.md
+    ports:
+      - "127.0.0.1:8095:8000"
+    volumes:
+      - ./profile/profil.md:/data/profil.md:ro
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    cpus: 0.5
+    pids_limit: 100
+    networks:
+      - agent_net
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"
+
+networks:
+  agent_net:
+    driver: bridge

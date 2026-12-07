@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="pl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>Agent rekrutacyjny</title>
+  <link rel="preload" href="/static/fonts/geist-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <div class="bar">
+    <span class="mono"><span class="bar__tag">Agent rekrutacyjny</span> / protokół rozmowy</span>
+    <span class="mono bar__right">example.com</span>
+  </div>
+
+  <main class="shell">
+    <header class="top">
+      <h1>Kandydat<span class="dot">.</span></h1>
+      <p class="role mono">Stanowisko · specjalizacja</p>
+      <p class="lead">Zapytaj o doświadczenie, projekty, kompetencje albo ograniczenia. Agent odpowiada wyłącznie na podstawie profilu kandydata i mówi wprost, gdy czegoś nie wie.</p>
+    </header>
+
+    <form id="access" class="access" autocomplete="off" novalidate>
+      <label for="token" class="label mono"><span class="num">[01]</span> Token dostępu</label>
+      <div class="access__row">
+        <input id="token" name="token" type="password" maxlength="200" aria-describedby="access-hint" placeholder="Wklej token dostępu" spellcheck="false">
+        <button type="submit" id="connect" class="btn">Połącz</button>
+      </div>
+      <p class="hint" id="access-hint" aria-live="polite">Token jest trzymany tylko w pamięci tej karty i znika po jej zamknięciu.</p>
+    </form>
+
+    <section id="chat" class="chat" hidden>
+      <div id="suggestions" class="starters">
+        <p class="label mono">Pytania na start</p>
+        <ol class="starters__list">
+          <li><button type="button" data-q="Jakie projekty kandydat zrealizował?"><span class="num mono">[01]</span><span class="starters__q">Jakie projekty kandydat zrealizował?</span><span class="arrow" aria-hidden="true">→</span></button></li>
+          <li><button type="button" data-q="Jak kandydat pracuje z klientem?"><span class="num mono">[02]</span><span class="starters__q">Jak kandydat pracuje z klientem?</span><span class="arrow" aria-hidden="true">→</span></button></li>
+          <li><button type="button" data-q="Dlaczego kandydat chce pracować na tym stanowisku?"><span class="num mono">[03]</span><span class="starters__q">Dlaczego kandydat chce pracować na tym stanowisku?</span><span class="arrow" aria-hidden="true">→</span></button></li>
+          <li><button type="button" data-q="Od kiedy kandydat jest dostępny?"><span class="num mono">[04]</span><span class="starters__q">Od kiedy kandydat jest dostępny?</span><span class="arrow" aria-hidden="true">→</span></button></li>
+        </ol>
+      </div>
+
+      <ol id="log" class="log" aria-live="polite"></ol>
+
+      <form id="ask" class="ask" autocomplete="off">
+        <label for="message" class="visually-hidden">Pytanie</label>
+        <textarea id="message" name="message" rows="1" maxlength="4000" required placeholder="Zadaj pytanie o kandydata…"></textarea>
+        <div class="ask__bar">
+          <span class="ask__hint mono"><span class="keys">Enter wysyła · Shift+Enter nowa linia · </span><span id="counter">0 / 4000</span></span>
+          <button type="submit" id="send" class="btn">Wyślij</button>
+        </div>
+      </form>
+      <p id="status" class="status mono" role="status"></p>
+    </section>
+
+    <footer class="foot mono">
+      <p>Dostęp programowy: REST <code>POST /v1/chat</code> i MCP <code>/mcp</code> (narzędzie <code>ask_candidate</code>), oba z tokenem Bearer.</p>
+    </footer>
+  </main>
+</body>
+</html>
