@@ -57,6 +57,11 @@ def parse_access_tokens(raw: str) -> tuple[AccessToken, ...]:
     return tuple(tokens)
 
 
+def parse_hosts(raw: str) -> tuple[str, ...]:
+    """Lista hostów oddzielonych przecinkami; spacje wokół wpisów są pomijane."""
+    return tuple(host.strip() for host in raw.split(",") if host.strip())
+
+
 def _int(name: str, default: int) -> int:
     value = os.environ.get(name)
     if value is None:
@@ -77,7 +82,7 @@ def load_settings() -> Settings:
     profile_path = Path(os.environ.get("PROFILE_PATH", "/data/profil.md"))
     if not profile_path.is_file():
         raise ConfigError(f"Brak pliku profilu: {profile_path}")
-    extra_hosts = tuple(filter(None, os.environ.get("EXTRA_ALLOWED_HOSTS", "").split(",")))
+    extra_hosts = parse_hosts(os.environ.get("EXTRA_ALLOWED_HOSTS", ""))
     return Settings(
         anthropic_api_key=api_key,
         access_tokens=parse_access_tokens(os.environ.get("ACCESS_TOKENS", "")),

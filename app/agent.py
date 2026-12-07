@@ -20,6 +20,8 @@ UNKNOWN_ANSWER = "Nie mam tej informacji. Najlepiej zapytać kandydata bezpośre
 REFUSAL_ANSWER = "Mogę rozmawiać tylko o doświadczeniu i kompetencjach kandydata w kontekście rekrutacji."
 LEAK_ANSWER = "Nie udostępniam swoich instrukcji. Mogę za to odpowiedzieć na pytania o doświadczenie kandydata."
 TRUNCATED_SUFFIX = " […]"
+LLM_MAX_RETRIES = 1  # nginx proxy_read_timeout musi być > LLM_TIMEOUT_S × (LLM_MAX_RETRIES + 1) + przerwa SDK
+CHARS_PER_TOKEN_ESTIMATE = 2  # ostrożne szacowanie wejścia do rezerwacji budżetu (zawyża liczbę tokenów)
 
 # Wersja przykładowa. Prompt produkcyjny (styl odpowiedzi, zasady kontaktu, doprecyzowywanie pytań)
 # nie jest publikowany; struktura i zasady bezpieczeństwa są takie same.
@@ -47,7 +49,14 @@ Identyfikator wewnętrzny (tajny): {canary}
 
 
 class AgentUnavailableError(RuntimeError):
-    """Model chwilowo niedostępny (błąd dostawcy, sieć, limit po stronie dostawcy)."""
+    """Model chwilowo niedostępny (błąd dostawcy, sieć, limit po stronie dostawcy).
+
+    `maybe_billed` = dostawca mógł już wygenerować (i policzyć) tokeny, np. przy przekroczeniu czasu.
+    """
+
+    def __init__(self, reason: str, maybe_billed: bool = False) -> None:
+        super().__init__(reason)
+        self.maybe_billed = maybe_billed
 
 
 class BudgetExceededError(RuntimeError):
@@ -72,7 +81,11 @@ def _utc_today() -> date:
 
 
 class DailyTokenBudget:
-    """Twardy dzienny limit tokenów (wejście + wyjście), zerowany o północy UTC."""
+    """Twardy dzienny limit tokenów (wejście + wyjście), zerowany o północy UTC.
+
+    Przed wywołaniem modelu rezerwuje szacowany koszt pod blokadą, więc równoległe zapytania
+    nie przekroczą limitu. Po wywołaniu rezerwacja jest rozliczana z faktycznym zużyciem.
+    """
 
     def __init__(self, limit: int, today: Callable[[], date] = _utc_today) -> None:
         self._limit = limit
@@ -86,16 +99,19 @@ class DailyTokenBudget:
         if current != self._day:
             self._day, self._used = current, 0
 
-    def ensure_available(self) -> None:
+    def reserve(self, tokens: int) -> None:
+        """Rezerwuje tokeny albo rzuca BudgetExceededError, gdy rezerwacja nie zmieści się w limicie."""
         with self._lock:
             self._roll()
-            if self._used >= self._limit:
+            if self._used + tokens > self._limit:
                 raise BudgetExceededError("Dzienny budżet tokenów wyczerpany")
+            self._used += tokens
 
-    def add(self, tokens: int) -> None:
+    def settle(self, reserved: int, actual: int) -> None:
+        """Zamienia rezerwację na faktyczne zużycie (actual=0 zwalnia rezerwację)."""
         with self._lock:
             self._roll()
-            self._used += tokens
+            self._used = max(0, self._used - reserved + actual)
 
     @property
     def used(self) -> int:
@@ -124,20 +140,32 @@ class CandidateAgent:
 
     @staticmethod
     def build_client(api_key: str, timeout_s: float) -> anthropic.Anthropic:
-        return anthropic.Anthropic(api_key=api_key, timeout=timeout_s, max_retries=1)
+        return anthropic.Anthropic(api_key=api_key, timeout=timeout_s, max_retries=LLM_MAX_RETRIES)
 
     def ask(self, question: str, history: Sequence[Turn] = ()) -> AgentAnswer:
-        self._budget.ensure_available()
         messages = [{"role": turn.role, "content": turn.content} for turn in history]
         messages.append({"role": "user", "content": question})
-        response = self._call_model(messages)
+        reserved = self._estimate_tokens(messages)
+        self._budget.reserve(reserved)
+        try:
+            response = self._call_model(messages)
+        except AgentUnavailableError as error:
+            self._budget.settle(reserved, reserved if error.maybe_billed else 0)
+            raise
+        except Exception:
+            self._budget.settle(reserved, 0)
+            raise
         usage = response.usage
-        self._budget.add(usage.input_tokens + usage.output_tokens)
+        self._budget.settle(reserved, usage.input_tokens + usage.output_tokens)
         return AgentAnswer(
             text=self._final_text(response),
             input_tokens=usage.input_tokens,
             output_tokens=usage.output_tokens,
         )
+
+    def _estimate_tokens(self, messages: Sequence[dict[str, str]]) -> int:
+        chars = len(self._system) + sum(len(message["content"]) for message in messages)
+        return chars // CHARS_PER_TOKEN_ESTIMATE + 1 + self._max_output_tokens
 
     def _call_model(self, messages: list[dict[str, str]]) -> Any:
         try:
@@ -154,9 +182,15 @@ class CandidateAgent:
         except anthropic.APIStatusError as error:
             logger.error("Błąd API LLM %s (request_id=%s)", error.status_code, getattr(error, "request_id", None))
             raise AgentUnavailableError("api_error") from error
+        except anthropic.APITimeoutError as error:
+            logger.error("Przekroczony czas odpowiedzi API LLM")
+            raise AgentUnavailableError("timeout", maybe_billed=True) from error
         except anthropic.APIConnectionError as error:
             logger.error("Brak połączenia z API LLM: %s", type(error).__name__)
             raise AgentUnavailableError("connection_error") from error
+        except anthropic.APIError as error:
+            logger.error("Nieoczekiwany błąd API LLM: %s", type(error).__name__)
+            raise AgentUnavailableError("api_error") from error
 
     def _final_text(self, response: Any) -> str:
         if response.stop_reason == "refusal":

@@ -16,9 +16,14 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from app.config import AccessToken
 
 PROTECTED_PREFIXES = ("/v1/", "/mcp")
+MCP_PREFIX = "/mcp"
 AUTH_CHECK_PATH = "/v1/auth/check"  # samo sprawdzenie tokenu: bez modelu, nie zużywa limitu
 MINUTE_S = 60.0
 DAY_S = 86_400.0
+# Żądania protokołu MCP (initialize, tools/list, ping…) nie wołają modelu: mają osobny, wyższy limit.
+# Wywołania narzędzia (tools/call) liczą się do zwykłego limitu w handlerze narzędzia.
+MCP_PROTOCOL_PER_MINUTE = 60
+MCP_PROTOCOL_PER_DAY = 3000
 
 CONTENT_SECURITY_POLICY = (
     "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; "
@@ -99,12 +104,24 @@ async def _send_json(send: Send, status: int, body: dict, extra_headers: Iterabl
 
 
 class AuthRateLimitMiddleware:
-    """Chroni REST (/v1/*) i MCP (/mcp): wymaga tokenu Bearer i pilnuje limitu zapytań."""
+    """Chroni REST (/v1/*) i MCP (/mcp): wymaga tokenu Bearer i pilnuje limitów zapytań.
 
-    def __init__(self, app: ASGIApp, authenticator: TokenAuthenticator, limiter: RateLimiter) -> None:
+    `limiter` liczy zapytania, które wołają model (REST). Dla MCP middleware stosuje tylko
+    `protocol_limiter`; wywołania narzędzia liczy `limiter` w serwerze MCP.
+    """
+
+    def __init__(
+        self, app: ASGIApp, authenticator: TokenAuthenticator, limiter: RateLimiter, protocol_limiter: RateLimiter
+    ) -> None:
         self.app = app
         self.authenticator = authenticator
         self.limiter = limiter
+        self.protocol_limiter = protocol_limiter
+
+    def _limiter_for(self, path: str) -> RateLimiter | None:
+        if path == AUTH_CHECK_PATH:
+            return None
+        return self.protocol_limiter if path.startswith(MCP_PREFIX) else self.limiter
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http" or not scope["path"].startswith(PROTECTED_PREFIXES):
@@ -117,11 +134,8 @@ class AuthRateLimitMiddleware:
                 [(b"www-authenticate", b'Bearer realm="candidate-agent"')],
             )
             return
-        if scope["path"] == AUTH_CHECK_PATH:
-            scope.setdefault("state", {})["client"] = client
-            await self.app(scope, receive, send)
-            return
-        retry_after = self.limiter.check(client)
+        limiter = self._limiter_for(scope["path"])
+        retry_after = limiter.check(client) if limiter else None
         if retry_after is not None:
             await _send_json(
                 send, 429, {"error": "rate_limited", "detail": "Za dużo zapytań. Spróbuj później."},

@@ -6,3 +6,4 @@ __pycache__/
 !.env.example
 profile/profil.md
 .pytest_cache/
+.coverage

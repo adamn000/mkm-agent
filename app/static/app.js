@@ -1,11 +1,11 @@
 "use strict";
 
 (() => {
-  const MAX_HISTORY = 6;
-  const MAX_CHARS = 4000;
-  const WARN_CHARS = 3600;
+  // Domyślne limity; właściwe przychodzą z serwera w odpowiedzi /v1/auth/check.
+  const DEFAULT_LIMITS = { max_message_chars: 4000, max_answer_chars: 12000, max_history_messages: 6 };
+  const WARN_RATIO = 0.9;
   const MAX_INPUT_PX = 320;
-  const state = { token: "", history: [], busy: false };
+  const state = { token: "", history: [], busy: false, limits: DEFAULT_LIMITS };
 
   const $ = (id) => document.getElementById(id);
   const accessForm = $("access");
@@ -109,8 +109,9 @@
     input.style.height = "auto";
     input.style.height = `${Math.min(input.scrollHeight, MAX_INPUT_PX)}px`;
     const length = input.value.length;
-    counter.textContent = `${length} / ${MAX_CHARS}`;
-    counter.classList.toggle("counter--warn", length >= WARN_CHARS);
+    const max = state.limits.max_message_chars;
+    counter.textContent = `${length} / ${max}`;
+    counter.classList.toggle("counter--warn", length >= Math.floor(max * WARN_RATIO));
   }
 
   function restoreQuestion(question) {
@@ -118,9 +119,22 @@
     fitInput();
   }
 
+  function resetConversation() {
+    state.history = [];
+    log.replaceChildren();
+    suggestions.hidden = false;
+  }
+
+  function applyLimits(limits) {
+    state.limits = { ...DEFAULT_LIMITS, ...limits };
+    input.maxLength = state.limits.max_message_chars;
+    fitInput();
+  }
+
   function lockOut(message) {
     state.token = "";
     state.busy = false;
+    resetConversation();
     chat.hidden = true;
     accessForm.hidden = false;
     tokenInput.value = "";
@@ -149,15 +163,47 @@
     return value.slice(value.lastIndexOf("=") + 1).replace(/^["']+|["']+$/g, "").trim();
   }
 
-  // Sprawdza token na serwerze przed otwarciem czatu. Zwraca klucz błędu albo null.
+  // Sprawdza token na serwerze przed otwarciem czatu. Zwraca { error } albo { limits }.
   async function verifyToken(token) {
     try {
       const response = await fetch("/v1/auth/check", { headers: { Authorization: `Bearer ${token}` } });
-      if (response.status === 401) return "invalid";
-      return response.ok ? null : "failed";
+      if (response.status === 401) return { error: "invalid" };
+      if (!response.ok) return { error: "failed" };
+      const data = await response.json().catch(() => ({}));
+      return { limits: data.limits || {} };
     } catch {
-      return "offline";
+      return { error: "offline" };
     }
+  }
+
+  // Historia mieści się w limitach serwera: ostatnie wpisy, zaczyna się od pytania.
+  function historyToSend() {
+    const recent = state.history.slice(-state.limits.max_history_messages);
+    return recent[0]?.role === "assistant" ? recent.slice(1) : recent;
+  }
+
+  function postChat(question, history) {
+    return fetch("/v1/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${state.token}` },
+      body: JSON.stringify({ message: question, history }),
+    });
+  }
+
+  async function errorCode(response) {
+    const data = await response.clone().json().catch(() => ({}));
+    return data.error || "";
+  }
+
+  // Gdy serwer odrzuci historię (za długa, nieważny podpis po restarcie, 413 z nginx), pytamy
+  // jeszcze raz bez kontekstu zamiast blokować rozmowę.
+  async function sendQuestion(question) {
+    const history = historyToSend();
+    const response = await postChat(question, history);
+    const historyRejected = response.status === 413 || (response.status === 422 && (await errorCode(response)) !== "invalid_message");
+    if (!historyRejected || !history.length) return { response, contextDropped: false };
+    state.history = [];
+    return { response: await postChat(question, []), contextDropped: true };
   }
 
   async function ask(question) {
@@ -168,11 +214,7 @@
     const answerBody = addTurn(question);
     setBusy(true);
     try {
-      const response = await fetch("/v1/chat", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${state.token}` },
-        body: JSON.stringify({ message: question, history: state.history.slice(-MAX_HISTORY) }),
-      });
+      const { response, contextDropped } = await sendQuestion(question);
       if (response.status === 401) {
         log.lastElementChild?.remove();
         lockOut(ERRORS[401]);
@@ -190,9 +232,10 @@
       state.history = [
         ...state.history,
         { role: "user", content: question },
-        { role: "assistant", content: data.answer },
-      ].slice(-MAX_HISTORY);
+        { role: "assistant", content: data.answer, signature: data.signature },
+      ].slice(-state.limits.max_history_messages);
       setBusy(false);
+      if (contextDropped) statusLine.textContent = "Wcześniejszy kontekst rozmowy został pominięty.";
     } catch {
       log.lastElementChild?.remove();
       setBusy(false);
@@ -213,7 +256,7 @@
       return;
     }
     setConnecting(true);
-    const error = await verifyToken(token);
+    const { error, limits } = await verifyToken(token);
     setConnecting(false);
     if (error) {
       setAccessHint(ACCESS_ERRORS[error], true);
@@ -222,6 +265,7 @@
       return;
     }
     setAccessHint(DEFAULT_HINT, false);
+    applyLimits(limits);
     state.token = token;
     accessForm.hidden = true;
     chat.hidden = false;
